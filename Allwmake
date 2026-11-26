@@ -1,0 +1,158 @@
+cd "${0%/*}" || exit                                # Run from this directory
+. ${WM_PROJECT_DIR:?}/wmake/scripts/AllwmakeParseArguments
+
+echo "========================================"
+echo "Replace original OpenFOAM models"
+echo "========================================"
+echo
+
+# ============================================================
+# Define source/destination directory pairs
+#
+# Format:
+#   "source_directory|destination_directory"
+# ============================================================
+replaceDirs=(
+    "./src/thermophysicalModels|$WM_PROJECT_DIR/src/thermophysicalModels"
+    "./src/finiteVolume|$WM_PROJECT_DIR/src/finiteVolume"
+    "./src/thermoTools|$WM_PROJECT_DIR/src/thermoTools"
+)
+
+# ============================================================
+# Check all source directories BEFORE removing anything
+# ============================================================
+echo "[INFO] Checking source directories..."
+
+for item in "${replaceDirs[@]}"; do
+
+    srcDir="${item%%|*}"
+
+    if [ ! -d "$srcDir" ]; then
+        echo "[ERROR] Source directory does not exist:"
+        echo "        $srcDir"
+        exit 1
+    fi
+
+done
+
+# radiation must exist in the new thermophysicalModels
+if [ ! -d "./src/thermophysicalModels/radiation" ]; then
+    echo "[ERROR] New radiation directory does not exist:"
+    echo "        ./src/thermophysicalModels/radiation"
+    exit 1
+fi
+
+echo "[OK] All source directories found."
+echo
+
+# Remove ONLY the original radiation directory
+radiationDir="$WM_PROJECT_DIR/src/thermophysicalModels/radiation"
+
+echo "========================================"
+echo "Remove original radiation models"
+echo "========================================"
+echo "Target: $radiationDir"
+echo
+
+if [ -d "$radiationDir" ]; then
+    echo "[INFO] Removing original radiation directory..."
+    if rm -rf -- "$radiationDir"; then
+        echo "[OK] Original radiation directory removed successfully."
+    else
+        echo "[ERROR] Failed to remove radiation directory:"
+        echo "        $radiationDir"
+        exit 1
+    fi
+else
+    echo "[INFO] Radiation directory does not exist. Skip removal."
+fi
+
+echo
+
+# ============================================================
+# Replacement function
+# ============================================================
+replace_directory()
+{
+    srcDir="$1"
+    dstDir="$2"
+
+    echo "----------------------------------------"
+    echo "Source      : $srcDir"
+    echo "Destination : $dstDir"
+    echo
+
+    echo "[INFO] clean : $dstDir"
+    wclean -all "$dstDir"
+
+    # Ensure destination exists
+    if ! mkdir -p "$dstDir"; then
+        echo "[ERROR] Failed to create destination directory:"
+        echo "        $dstDir"
+        return 1
+    fi
+
+    echo "[INFO] Copying / overwriting files..."
+
+    if ! cp -a "$srcDir"/. "$dstDir"/; then
+        echo "[ERROR] Failed to copy files."
+        echo "        From: $srcDir"
+        echo "        To  : $dstDir"
+        return 1
+    fi
+
+    echo "[OK] Copy completed successfully."
+    echo
+
+    return 0
+}
+
+
+# ============================================================
+# Loop over all directory pairs
+# ============================================================
+for item in "${replaceDirs[@]}"; do
+
+    srcDir="${item%%|*}"
+    dstDir="${item#*|}"
+
+    if ! replace_directory "$srcDir" "$dstDir"; then
+        echo
+        echo "========================================"
+        echo "[ERROR] Replacement process aborted."
+        echo "========================================"
+        exit 1
+    fi
+
+done
+
+
+echo "========================================"
+echo "[OK] All directories replaced successfully."
+echo "========================================"
+
+echo ========================================
+echo Compile OpenFOAM models
+echo ========================================
+cd "$WM_PROJECT_DIR" || exit 1
+./Allwmake $*
+if [ $? -ne 0 ]; then
+    echo "[ERROR] Failed to compile OpenFOAM models."
+    exit 1
+fi
+
+echo ========================================
+echo Compile OpenFOAM user library
+echo ========================================
+cd "$HOME/OpenFOAM/porousHeatTransfer" || exit 1
+wmake -all $targetType porousTools   || exit 1
+ 
+echo ========================================
+echo Compile OpenFOAM user applications
+echo ========================================
+
+wmake -all $targetType solvers    || exit 1
+
+echo ========================================
+echo Done OpenFOAM user applications
+echo ========================================

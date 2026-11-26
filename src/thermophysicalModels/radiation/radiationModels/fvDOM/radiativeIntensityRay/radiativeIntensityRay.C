@@ -1,0 +1,384 @@
+/*---------------------------------------------------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     |
+    \\  /    A nd           | www.openfoam.com
+     \\/     M anipulation  |
+-------------------------------------------------------------------------------
+    Copyright (C) 2011-2017 OpenFOAM Foundation
+    Copyright (C) 2018-2021 OpenCFD Ltd
+-------------------------------------------------------------------------------
+License
+    This file is part of OpenFOAM.
+
+    OpenFOAM is free software: you can redistribute it and/or modify it
+    under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    OpenFOAM is distributed in the hope that it will be useful, but WITHOUT
+    ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+    FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+    for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with OpenFOAM.  If not, see <http://www.gnu.org/licenses/>.
+
+\*---------------------------------------------------------------------------*/
+
+#include "radiativeIntensityRay.H"              /*辐射强度射线类头文件*/
+#include "fvm.H"                                /*有限体积法离散算子头文件*/
+#include "fvDOM.H"                              /*有限体积法离散头文件*/
+#include "constants.H"                          /*数学常数头文件*/
+
+//dw:Add
+#include "scatterModel.H"                       /*散射模型类头文件*/
+//dw::End
+
+using namespace Foam::constant;
+
+const Foam::word
+Foam::radiation::radiativeIntensityRay::intensityPrefix("ILambda");
+
+
+// * * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * //
+
+Foam::radiation::radiativeIntensityRay::radiativeIntensityRay
+(
+    const fvDOM& dom,
+    const fvMesh& mesh,
+    const scalar phi,
+    const scalar theta,
+    const scalar deltaPhi,
+    const scalar deltaTheta,
+    const label nLambda,
+    const absorptionEmissionModel& absorptionEmission,
+    const blackBodyEmission& blackBody,
+    const label rayId
+)
+:
+    dom_(dom),
+    mesh_(mesh),
+    absorptionEmission_(absorptionEmission),
+    blackBody_(blackBody),
+    I_
+    (
+        IOobject
+        (
+            "I" + name(rayId),
+            mesh_.time().timeName(),
+            mesh_,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE
+        ),
+        mesh_,
+        dimensionedScalar(dimMass/pow3(dimTime), Zero)
+    ),
+    qr_
+    (
+        IOobject
+        (
+            "qr" + name(rayId),
+            mesh_.time().timeName(),
+            mesh_,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE
+        ),
+        mesh_,
+        dimensionedScalar(dimMass/pow3(dimTime), Zero)
+    ),
+    qin_
+    (
+        IOobject
+        (
+            "qin" + name(rayId),
+            mesh_.time().timeName(),
+            mesh_,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE
+        ),
+        mesh_,
+        dimensionedScalar(dimMass/pow3(dimTime), Zero)
+    ),
+    qem_
+    (
+        IOobject
+        (
+            "qem" + name(rayId),
+            mesh_.time().timeName(),
+            mesh_,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE
+        ),
+        mesh_,
+        dimensionedScalar(dimMass/pow3(dimTime), Zero)
+    ),
+    d_(Zero),
+    dAve_(Zero),
+    theta_(theta),
+    phi_(phi),
+    omega_(0.0),
+    nLambda_(nLambda),
+    ILambda_(nLambda),
+    myRayId_(rayId)
+{
+    // Calculate the direction vector and solid angle
+    scalar sinTheta = Foam::sin(theta);
+    scalar cosTheta = Foam::cos(theta);
+    scalar sinPhi = Foam::sin(phi);
+    scalar cosPhi = Foam::cos(phi);
+
+    omega_ = 2.0*sinTheta*Foam::sin(deltaTheta/2.0)*deltaPhi;
+    // Calculate the direction vector and average direction vector inside the solid angle
+    d_ = vector(sinTheta*sinPhi, sinTheta*cosPhi, cosTheta);
+    dAve_ = vector
+    (
+        sinPhi
+       *Foam::sin(0.5*deltaPhi)
+       *(deltaTheta - Foam::cos(2.0*theta)
+       *Foam::sin(deltaTheta)),
+        cosPhi
+       *Foam::sin(0.5*deltaPhi)
+       *(deltaTheta - Foam::cos(2.0*theta)
+       *Foam::sin(deltaTheta)),
+        0.5*deltaPhi*Foam::sin(2.0*theta)*Foam::sin(deltaTheta)
+    );
+
+    if (mesh_.nSolutionD() == 2)
+    {
+        vector meshDir(Zero);
+        if (dom_.meshOrientation() != vector::zero)
+        {
+            meshDir = dom_.meshOrientation();
+        }
+        else
+        {
+            for (direction cmpt=0; cmpt<vector::nComponents; cmpt++)
+            {
+                if (mesh_.geometricD()[cmpt] == -1)
+                {
+                    meshDir[cmpt] = 1;
+                }
+            }
+        }
+        const vector normal(vector(0, 0, 1));
+
+        const tensor coordRot = rotationTensor(normal, meshDir);
+
+        dAve_ = coordRot & dAve_;
+        d_ = coordRot & d_;
+    }
+    else if (mesh_.nSolutionD() == 1)
+    {
+        vector meshDir(Zero);
+        if (dom_.meshOrientation() != vector::zero)
+        {
+            meshDir = dom_.meshOrientation();
+        }
+        else
+        {
+            for (direction cmpt=0; cmpt<vector::nComponents; cmpt++)
+            {
+                if (mesh_.geometricD()[cmpt] == 1)
+                {
+                    meshDir[cmpt] = 1;
+                }
+            }
+        }
+        
+        const vector normal(vector(1, 0, 0));
+
+        dAve_ = (dAve_ & normal)*meshDir;
+        d_ = (d_ & normal)*meshDir;
+    }
+
+    autoPtr<volScalarField> IDefaultPtr;
+
+    forAll(ILambda_, lambdaI)
+    {
+        IOobject IHeader
+        (
+            intensityPrefix + "_" + name(rayId) + "_" + name(lambdaI),
+            mesh_.time().timeName(),
+            mesh_,
+            IOobject::MUST_READ,
+            IOobject::AUTO_WRITE
+        );
+
+        // Check if field exists and can be read
+        if (IHeader.typeHeaderOk<volScalarField>(true))
+        {
+            ILambda_.set
+            (
+                lambdaI,
+                new volScalarField(IHeader, mesh_)
+            );
+        }
+        else
+        {
+            // Demand driven load the IDefault field
+            if (!IDefaultPtr)
+            {
+                IDefaultPtr.reset
+                (
+                    new volScalarField
+                    (
+                        IOobject
+                        (
+                            "IDefault",
+                            mesh_.time().timeName(),
+                            mesh_,
+                            IOobject::MUST_READ,
+                            IOobject::NO_WRITE
+                        ),
+                        mesh_
+                    )
+                );
+            }
+
+            // Reset the MUST_READ flag
+            IOobject noReadHeader(IHeader);
+            noReadHeader.readOpt(IOobject::NO_READ);
+
+            ILambda_.set
+            (
+                lambdaI,
+                new volScalarField(noReadHeader, IDefaultPtr())
+            );
+
+            //dw::Add
+            //set initial value
+            ILambda_[lambdaI] = 
+                blackBody_.EbDeltaLambdaT(dom_.bands(lambdaI))()/constant::mathematical::pi;
+            //dw::End
+        }
+    }
+}
+
+
+// * * * * * * * * * * * * * * * * Destructor  * * * * * * * * * * * * * * * //
+
+Foam::radiation::radiativeIntensityRay::~radiativeIntensityRay()
+{}
+
+
+// * * * * * * * * * * * * * * * Member Functions  * * * * * * * * * * * * * //
+
+Foam::scalar Foam::radiation::radiativeIntensityRay::correct()
+{
+    // Reset boundary heat flux to zero
+    qr_.boundaryFieldRef() = 0.0;
+    qem_.boundaryFieldRef() = 0.0;
+    qin_.boundaryFieldRef() = 0.0;
+
+    scalar maxResidual = -GREAT;
+    
+    //dw::Modify
+    tmp<volScalarField> tIsLambda; 
+
+    if(dom_.includeScatter())
+    {
+        tIsLambda 
+        = 
+        volScalarField::New
+        (
+            "IsLambda",
+            IOobject::NO_REGISTER,
+            mesh_,
+            dimensionedScalar(dimPower/dimArea, 0.0)
+        );
+    }
+
+    forAll(ILambda_, lambdaI)
+    {
+        //- Calculate the absorption coefficient for the current wavelength
+        const volScalarField& fluidAbsorp = dom_.fluidAbsorp(lambdaI);
+        //- Calculate the refractive index for the current wavelength
+        const volScalarField n = absorptionEmission_.n(lambdaI)();
+        //- Calculate the scatter coefficient for the current wavelength
+        const volScalarField& sigma = dom_.sigmaLambda(lambdaI);
+
+        const surfaceScalarField Ji(dAve_ & mesh_.Sf());
+
+        //- Calculate the scatter radiation power for the current wavelength
+        if(dom_.includeScatter())
+        {
+            volScalarField& IsLambda = tIsLambda.ref();
+
+            for(label rayI = 0; rayI < dom_.nRay(); rayI++)
+            {
+                const radiativeIntensityRay& otherRay = dom_.IRay(rayI);
+
+                const volScalarField Phi
+                (
+                    dom_.scatter().phaseFunction(theta(), phi(), otherRay.theta(), otherRay.phi(), lambdaI)
+                );
+
+                IsLambda += otherRay.ILambda(lambdaI)*Phi*otherRay.omega();
+            }
+        }
+
+        fvScalarMatrix IiEq
+        (
+            fvm::div(Ji, ILambda_[lambdaI], "div(Ji,Ii_h)")
+          + fvm::Sp(fluidAbsorp*omega_, ILambda_[lambdaI])
+        ==
+            1.0/constant::mathematical::pi*omega_
+           *(
+                (fluidAbsorp - absorptionEmission_.aDisp(lambdaI))*n*n
+               *blackBody_.EbDeltaLambdaT(dom_.bands(lambdaI))
+
+              + absorptionEmission_.E(lambdaI)/4
+            )
+        );
+
+        if(dom_.includeScatter())
+        {
+            //-Scatter term
+            IiEq  += fvm::Sp(sigma*omega_, ILambda_[lambdaI])
+                        - 0.25/constant::mathematical::pi*omega_*sigma*tIsLambda();
+        }
+
+        if(dom_.absorpPhaseLTNE())
+        {
+            const volScalarField& solidAbsorp = dom_.solidAbsorp(lambdaI);
+            const volScalarField n1 = absorptionEmission_.model2().n(lambdaI);
+
+            IiEq += fvm::Sp(solidAbsorp*omega_, ILambda_[lambdaI])
+                    - 1.0/constant::mathematical::pi*omega_
+                    *(
+                        solidAbsorp*n1*n1
+                        *dom_.solidBlackBody().EbDeltaLambdaT(dom_.bands(lambdaI))
+                    );
+        }
+
+        IiEq.relax();
+
+        const solverPerformance ILambdaSol = solve
+        (
+            IiEq,
+            mesh_.solver("Ii")
+        );
+
+        const scalar initialRes =
+            ILambdaSol.initialResidual()*omega_/dom_.omegaMax();
+
+        maxResidual = max(initialRes, maxResidual);
+    }
+
+    return maxResidual;
+}
+
+
+void Foam::radiation::radiativeIntensityRay::addIntensity()
+{
+    I_ = dimensionedScalar(dimMass/pow3(dimTime), Zero);
+
+    forAll(ILambda_, lambdaI)
+    {
+        I_ += ILambda_[lambdaI];
+    }
+}
+
+
+// ************************************************************************* //

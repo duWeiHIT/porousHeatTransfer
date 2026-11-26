@@ -1,0 +1,20 @@
+BCs = derivedFvPatchFields
+
+$(BCs)/cyclicFixedTemperature/cyclicFixedTemperatureFvPatchScalarField.C
+$(BCs)/turbulentTemperaturePorousRadCoupledMixed/turbulentTemperaturePorousRadCoupledMixedFvPatchScalarField.C
+$(BCs)/turbulentTemperatureRadMapCoupledMixed/turbulentTemperatureRadMapCoupledMixedFvPatchScalarField.C
+$(BCs)/porousRadMapped/porousRadMappedFvPatchScalarField.C
+
+heatTransferModel/porousHeatTransferModel.C
+heatTransferModel/porousHeatTransferModelNew.C
+heatTransferModel/porousHeatTransferModels.C
+
+heatTransferModel/DasSaurish/DasSaurishHeatTransferModel.C
+heatTransferModel/Dietrich/DietrichHeatTransferModel.C
+heatTransferModel/Handley/HandleyHeatTransferModel.C
+heatTransferModel/Wakao/WakaoHeatTransferModel.C
+heatTransferModel/WuZhiYong/WuZhiYongHeatTransferModel.C
+heatTransferModel/Coded/CodedHeatTransferModel.C
+heatTransferModel/none/noneHeatTransferModel.C
+
+LIB = $(FOAM_USER_LIBBIN)/libporousTools
